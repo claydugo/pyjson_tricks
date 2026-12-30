@@ -363,36 +363,51 @@ def _pandas_column_key(name, primitives):
 
 
 def _pandas_series_name(name):
-	from numpy import bool_, floating, integer, isfinite
-	if name is None or (isinstance(name, (int, float, bool_, floating, integer)) and isfinite(float(name))):
+	from numpy import bool_, floating, integer, isfinite, longdouble
+	if name is None or isinstance(name, (int, bool_, integer)):
+		return name
+	if isinstance(name, (float, floating)) and not isinstance(name, longdouble) and isfinite(name):
 		return name
 	return str(name)
 
 
 def _check_pandas_dtypes(dtypes):
-	from pandas import CategoricalDtype, PeriodDtype
+	from pandas import CategoricalDtype, Period, PeriodDtype
 	for dtype in dtypes:
 		values = dtype.categories.dtype if isinstance(dtype, CategoricalDtype) else dtype
-		if isinstance(values, PeriodDtype):
-			raise TypeError('pandas data of type {} could not be encoded, its values would be lost'.format(values))
+		mixed = values == object and isinstance(dtype, CategoricalDtype)
+		if isinstance(values, PeriodDtype) or (mixed and any(isinstance(value, Period) for value in dtype.categories)):
+			raise TypeError('pandas data of type {} could not be encoded, its period values would be lost'.format(values))
 
 
 def _pandas_categories(dtype):
 	"""
 	Describe the categories of a categorical column, `None` for other columns.
 	"""
-	from pandas import CategoricalDtype
+	from pandas import CategoricalDtype, DatetimeTZDtype, Timestamp
 	if not isinstance(dtype, CategoricalDtype):
 		return None
 	nanoseconds = getattr(dtype.categories, 'nanosecond', getattr(dtype.categories, 'nanoseconds', None))
 	if nanoseconds is not None and (nanoseconds != 0).any():
 		# The values are stored in microseconds, so they would not match their category.
 		raise ValueError('pandas categories with nanoseconds could not be encoded, their values would be lost')
+	type_name = str(dtype.categories.dtype)
+	if isinstance(dtype.categories.dtype, DatetimeTZDtype):
+		timezone_name = _timezone_name(Timestamp(0, tz=dtype.categories.dtype.tz))
+		type_name = 'datetime64[{}, {}]'.format(dtype.categories.dtype.unit, timezone_name)
 	return hashodict((
 		('values', tuple(dtype.categories.values)),
-		('type', str(dtype.categories.dtype)),
+		('type', type_name),
 		('ordered', bool(dtype.ordered)),
 	))
+
+
+def _pandas_values(column, primitives):
+	from pandas import CategoricalDtype, DatetimeTZDtype
+	if not primitives and isinstance(column.dtype, CategoricalDtype):
+		if isinstance(column.dtype.categories.dtype, DatetimeTZDtype):
+			return tuple(column.astype(column.dtype.categories.dtype).values)
+	return tuple(column.values)
 
 
 def pandas_encode(obj, primitives=False):
@@ -421,7 +436,7 @@ def pandas_encode(obj, primitives=False):
 			key = _pandas_column_key(name, primitives)
 			if not primitives and key in repr:
 				raise ValueError('Duplicate DataFrame column key: {}'.format(key))
-			repr[key] = tuple(obj.iloc[:, k].values)
+			repr[key] = _pandas_values(obj.iloc[:, k], primitives)
 		return repr
 	if isinstance(obj, Series):
 		repr = hashodict()
@@ -434,7 +449,7 @@ def pandas_encode(obj, primitives=False):
 			if categories:
 				repr['__pandas_series__']['categories'] = categories
 		repr['index'] = tuple(obj.index.values)
-		repr['data'] = tuple(obj.values)
+		repr['data'] = _pandas_values(obj, primitives)
 		return repr
 	return obj
 
